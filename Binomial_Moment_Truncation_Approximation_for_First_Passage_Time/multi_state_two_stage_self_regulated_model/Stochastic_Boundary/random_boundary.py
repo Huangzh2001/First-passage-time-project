@@ -8,88 +8,257 @@ from scipy.special import eval_jacobi, roots_jacobi
 from scipy.stats import truncnorm
 
 
+
+
+# @dataclass(frozen=True)
+# class RandomBoundary:
+#     kind: str
+#     lower: float = 3.5
+#     upper: float = 7.5
+#     sigma: float = 1.
+#     kappa: float = 1.
+#     theta: float = .5  # Jacobi 用区间比例；OU 用区间位置的比例
+#     criterion: Callable = protein_threshold
+
+#     def __post_init__(self):
+#         if (self.kind not in ('brownian', 'jacobi', 'ou') or self.lower >= self.upper
+#                 or self.sigma <= 0 or self.kappa <= 0 or not 0 < self.theta < 1):
+#             raise ValueError('Invalid boundary parameters')
+
+#     def g(self, m, n, x):
+#         """计算 g >= 0 的判据，支持 NumPy 数组和广播。"""
+#         return np.broadcast_to(self.criterion(m, n, x), np.broadcast(m, n, x).shape)
+
+#     def initial(self, rng, paths):
+#         if self.kind == 'brownian':
+#             y = rng.random(paths)
+#         elif self.kind == 'jacobi':
+#             a = 2 * self.kappa * self.theta / self.sigma**2
+#             b = 2 * self.kappa * (1-self.theta) / self.sigma**2
+#             y = rng.beta(a, b, paths)
+#         else:
+#             center = self.lower + self.theta * (self.upper-self.lower)
+#             spread = self.sigma / np.sqrt(2 * self.kappa)
+#             return truncnorm.rvs((self.lower-center)/spread, (self.upper-center)/spread,
+#                                  loc=center, scale=spread, size=paths, random_state=rng)
+#         return self.lower + (self.upper-self.lower) * y
+
+#     def advance(self, x, elapsed, rng):
+#         width = self.upper-self.lower
+#         if self.kind == 'jacobi':
+#             y = (x-self.lower)/width
+#             y += self.kappa*(self.theta-y)*elapsed
+#             y += self.sigma*np.sqrt(np.clip(y*(1-y), 0, None)*elapsed)*rng.normal(size=x.shape)
+#             return self.lower + width*np.clip(y, 0, 1)
+#         if self.kind == 'ou':
+#             center = self.lower + self.theta*width
+#             x = x + self.kappa*(center-x)*elapsed
+#         x = x-self.lower + self.sigma*np.sqrt(elapsed)*rng.normal(size=x.shape)
+#         return self.lower + width - np.abs(x % (2*width)-width)
+
+#     def basis(self, count, quadrature):
+#         width = self.upper-self.lower
+#         degrees = np.arange(count)
+#         if self.kind == 'jacobi':
+#             a = 2*self.kappa*self.theta/self.sigma**2
+#             b = 2*self.kappa*(1-self.theta)/self.sigma**2
+#             nodes, weights = roots_jacobi(quadrature, b-1, a-1)
+#             weights /= weights.sum()
+#             x = self.lower + (nodes+1)*width/2
+#             raw = np.column_stack([eval_jacobi(j, b-1, a-1, nodes) for j in degrees])
+#             phi = raw/np.sqrt(np.sum(weights[:, None]*raw**2, axis=0))
+#             eigenvalues = self.kappa*degrees + .5*self.sigma**2*degrees*(degrees-1)
+#             return x, weights, phi, eigenvalues
+#         nodes, weights = leggauss(quadrature)
+#         x = self.lower + (nodes+1)*width/2
+#         raw = np.cos(np.pi*(nodes[:, None]+1)*degrees/2)
+#         derivative = -np.pi*degrees[None, :]/width*np.sin(np.pi*(nodes[:, None]+1)*degrees/2)
+#         if self.kind == 'brownian':
+#             phi = raw*np.where(degrees == 0, 1., np.sqrt(2.))[None, :]
+#             return x, weights/2, phi, .5*self.sigma**2*(np.pi*degrees/width)**2
+#         center = self.lower + self.theta*width
+#         weights *= np.exp(-self.kappa*(x-center)**2/self.sigma**2)
+#         weights /= weights.sum()
+#         mass = raw.T @ (weights[:, None]*raw)
+#         stiffness = .5*self.sigma**2*derivative.T @ (weights[:, None]*derivative)
+#         eigenvalues, vectors = eigh(stiffness, mass)
+#         phi = raw @ vectors
+#         phi[:, 0] = 1.  # 归一常数基，零阶边界系数即总质量
+#         return x, weights, phi, eigenvalues
+
+
+# BrownianBoundary = lambda **kwargs: RandomBoundary('brownian', **kwargs)
+
+# def protein_threshold(m, n, x):
+#     return n - x
+
+
+"""Jacobi 和普通 OU 随机边界，以及可配置的首达判据。"""
+
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+from scipy.special import (
+    eval_jacobi,
+    roots_jacobi,
+    roots_hermitenorm,
+    eval_hermitenorm,
+    factorial,
+)
+
+
 def protein_threshold(m, n, x):
     return n - x
 
 
 @dataclass(frozen=True)
-class RandomBoundary:
-    kind: str
-    lower: float = 3.5
-    upper: float = 7.5
-    sigma: float = 1.
-    kappa: float = 1.
-    theta: float = .5  # Jacobi 用区间比例；OU 用区间位置的比例
+class JacobiBoundary:
+    lower: float = 2.5
+    upper: float = 10.5
+    sigma: float = 0.33
+    kappa: float = 1.1
+    theta: float = 0.19
     criterion: Callable = protein_threshold
 
     def __post_init__(self):
-        if (self.kind not in ('brownian', 'jacobi', 'ou') or self.lower >= self.upper
-                or self.sigma <= 0 or self.kappa <= 0 or not 0 < self.theta < 1):
-            raise ValueError('Invalid boundary parameters')
+        if (self.lower >= self.upper or self.sigma <= 0
+                or self.kappa <= 0 or not 0 < self.theta < 1):
+            raise ValueError("Invalid Jacobi parameters")
 
-    def g(self, m, n, x):
-        """计算 g >= 0 的判据，支持 NumPy 数组和广播。"""
-        return np.broadcast_to(self.criterion(m, n, x), np.broadcast(m, n, x).shape)
+    def g(self, m, n, x, t=None):
+        return np.broadcast_to(
+            self.criterion(m, n, x), np.broadcast(m, n, x).shape
+        )
 
     def initial(self, rng, paths):
-        if self.kind == 'brownian':
-            y = rng.random(paths)
-        elif self.kind == 'jacobi':
-            a = 2 * self.kappa * self.theta / self.sigma**2
-            b = 2 * self.kappa * (1-self.theta) / self.sigma**2
-            y = rng.beta(a, b, paths)
-        else:
-            center = self.lower + self.theta * (self.upper-self.lower)
-            spread = self.sigma / np.sqrt(2 * self.kappa)
-            return truncnorm.rvs((self.lower-center)/spread, (self.upper-center)/spread,
-                                 loc=center, scale=spread, size=paths, random_state=rng)
-        return self.lower + (self.upper-self.lower) * y
+        a = 2 * self.kappa * self.theta / self.sigma**2
+        b = 2 * self.kappa * (1 - self.theta) / self.sigma**2
+        y = rng.beta(a, b, paths)
+        return self.lower + (self.upper - self.lower) * y
 
     def advance(self, x, elapsed, rng):
-        width = self.upper-self.lower
-        if self.kind == 'jacobi':
-            y = (x-self.lower)/width
-            y += self.kappa*(self.theta-y)*elapsed
-            y += self.sigma*np.sqrt(np.clip(y*(1-y), 0, None)*elapsed)*rng.normal(size=x.shape)
-            return self.lower + width*np.clip(y, 0, 1)
-        if self.kind == 'ou':
-            center = self.lower + self.theta*width
-            x = x + self.kappa*(center-x)*elapsed
-        x = x-self.lower + self.sigma*np.sqrt(elapsed)*rng.normal(size=x.shape)
-        return self.lower + width - np.abs(x % (2*width)-width)
+        width = self.upper - self.lower
+        y = (x - self.lower) / width
+
+        y += self.kappa * (self.theta - y) * elapsed
+        y += self.sigma * np.sqrt(
+            np.clip(y * (1 - y), 0, None) * elapsed
+        ) * rng.normal(size=x.shape)
+
+        return self.lower + width * np.clip(y, 0, 1)
 
     def basis(self, count, quadrature):
-        width = self.upper-self.lower
+        width = self.upper - self.lower
         degrees = np.arange(count)
-        if self.kind == 'jacobi':
-            a = 2*self.kappa*self.theta/self.sigma**2
-            b = 2*self.kappa*(1-self.theta)/self.sigma**2
-            nodes, weights = roots_jacobi(quadrature, b-1, a-1)
-            weights /= weights.sum()
-            x = self.lower + (nodes+1)*width/2
-            raw = np.column_stack([eval_jacobi(j, b-1, a-1, nodes) for j in degrees])
-            phi = raw/np.sqrt(np.sum(weights[:, None]*raw**2, axis=0))
-            eigenvalues = self.kappa*degrees + .5*self.sigma**2*degrees*(degrees-1)
-            return x, weights, phi, eigenvalues
-        nodes, weights = leggauss(quadrature)
-        x = self.lower + (nodes+1)*width/2
-        raw = np.cos(np.pi*(nodes[:, None]+1)*degrees/2)
-        derivative = -np.pi*degrees[None, :]/width*np.sin(np.pi*(nodes[:, None]+1)*degrees/2)
-        if self.kind == 'brownian':
-            phi = raw*np.where(degrees == 0, 1., np.sqrt(2.))[None, :]
-            return x, weights/2, phi, .5*self.sigma**2*(np.pi*degrees/width)**2
-        center = self.lower + self.theta*width
-        weights *= np.exp(-self.kappa*(x-center)**2/self.sigma**2)
+
+        a = 2 * self.kappa * self.theta / self.sigma**2
+        b = 2 * self.kappa * (1 - self.theta) / self.sigma**2
+
+        nodes, weights = roots_jacobi(quadrature, b - 1, a - 1)
         weights /= weights.sum()
-        mass = raw.T @ (weights[:, None]*raw)
-        stiffness = .5*self.sigma**2*derivative.T @ (weights[:, None]*derivative)
-        eigenvalues, vectors = eigh(stiffness, mass)
-        phi = raw @ vectors
-        phi[:, 0] = 1.  # 归一常数基，零阶边界系数即总质量
+
+        x = self.lower + (nodes + 1) * width / 2
+
+        raw = np.column_stack([
+            eval_jacobi(j, b - 1, a - 1, nodes)
+            for j in degrees
+        ])
+
+        phi = raw / np.sqrt(
+            np.sum(weights[:, None] * raw**2, axis=0)
+        )
+
+        eigenvalues = (
+            self.kappa * degrees
+            + 0.5 * self.sigma**2 * degrees * (degrees - 1)
+        )
+
         return x, weights, phi, eigenvalues
 
 
-BrownianBoundary = lambda **kwargs: RandomBoundary('brownian', **kwargs)
+@dataclass(frozen=True)
+class OUBoundary:
+    center: float = 8.66
+    sigma: float = 0.62
+    kappa: float = 1.45
+    criterion: Callable = protein_threshold
+
+    def __post_init__(self):
+        if self.sigma <= 0 or self.kappa <= 0:
+            raise ValueError("Invalid OU parameters")
+
+    def g(self, m, n, x, t=None):
+        return np.broadcast_to(
+            self.criterion(m, n, x), np.broadcast(m, n, x).shape
+        )
+
+    def initial(self, rng, paths):
+        spread = self.sigma / np.sqrt(2 * self.kappa)
+        return rng.normal(self.center, spread, paths)
+
+    def advance(self, x, elapsed, rng):
+        decay = np.exp(-self.kappa * elapsed)
+        variance = -np.expm1(-2 * self.kappa * elapsed) / (
+            2 * self.kappa
+        )
+
+        return (
+            self.center
+            + (x - self.center) * decay
+            + self.sigma * np.sqrt(variance)
+            * rng.normal(size=x.shape)
+        )
+
+    def basis(self, count, quadrature):
+        nodes, weights = roots_hermitenorm(quadrature)
+        degrees = np.arange(count)
+
+        spread = self.sigma / np.sqrt(2 * self.kappa)
+        x = self.center + spread * nodes
+        weights = weights / np.sqrt(2 * np.pi)
+
+        phi = (
+            eval_hermitenorm(degrees[None, :], nodes[:, None])
+            / np.sqrt(factorial(degrees))[None, :]
+        )
+
+        eigenvalues = self.kappa * degrees
+
+        return x, weights, phi, eigenvalues
+
+
+def RandomBoundary(
+    kind,
+    lower=3.5,
+    upper=7.5,
+    sigma=1.,
+    kappa=1.,
+    theta=.5,
+    criterion=protein_threshold,
+):
+    """兼容原有调用方式，返回对应的独立边界对象。"""
+
+    if kind == "jacobi":
+        return JacobiBoundary(
+            lower=lower,
+            upper=upper,
+            sigma=sigma,
+            kappa=kappa,
+            theta=theta,
+            criterion=criterion,
+        )
+
+    if kind == "ou":
+        center = lower + theta * (upper - lower)
+        return OUBoundary(
+            center=center,
+            sigma=sigma,
+            kappa=kappa,
+            criterion=criterion,
+        )
+
+    raise ValueError("kind must be 'jacobi' or 'ou'")
 
 
 
